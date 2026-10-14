@@ -26,7 +26,8 @@
 # {url,tasks,recorded,final}, where recorded names the tasks holding a durable
 # record for the URL and final means a saved observation is merged or closed.
 # It is read-only and never contacts a forge.
-# Only canonical PR and issue URLs on the exact github.com host are supported;
+# Supported are canonical PR and issue URLs on the exact github.com host, and
+# GitLab merge requests on any other host (read through glab, see below);
 # other accepted URLs remain visibly unmeasured.
 # poll skips unsupported URLs without forge calls, unavailable output, wakes or
 # new error stamps, and clears their legacy errors without changing observation,
@@ -428,9 +429,13 @@ forge_bound_result() { # failed-rc failed-why fallback-rc
   fi
 }
 
-forge() {
-  local remaining rc=0 failed_rc=0 failed_why='' now read_deadline
+forge() { forge_run gh "$@"; }
+glab_forge() { forge_run glab "$@"; }
+
+forge_run() { # forge CLI, then its arguments
+  local bin=$1 remaining rc=0 failed_rc=0 failed_why='' now read_deadline
   local forge_err=${FORGE_ERR:-$TMP/forge.err} out summary why
+  shift
   out=$(mktemp "$TMP/forge-output.XXXXXX")
   now=$(date +%s)
   read_deadline=$((now + 5))
@@ -445,7 +450,7 @@ forge() {
     fi
     rc=0
     fm_run_timed "$remaining" env GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 \
-      gh "$@" > "$out" 2> "$forge_err" || rc=$?
+      GLAB_CHECK_UPDATE=false GLAB_NO_PROMPT=1 "$bin" "$@" > "$out" 2> "$forge_err" || rc=$?
     if [ "$rc" -eq 0 ]; then
       cat "$out"
       rm -f -- "$out"
@@ -489,9 +494,104 @@ wait_forges() { # background forge pids from one independent read wave
   return "$rc"
 }
 
-observe() { # canonical GitHub URL -> normalized JSON
+# One paginated glab read as a slurped array of pages, the shape gh --slurp gives.
+glab_pages() { # output endpoint
+  local out=$1
+  shift
+  glab_forge api "$@" --paginate --hostname "$MR_HOST" > "$out.raw" && jq -s . "$out.raw" > "$out"
+}
+
+observe_gitlab() { # canonical GitLab merge request URL -> normalized JSON
+  local url=$1 project projects head after file
+  local -a pids=()
+  rm -f -- "$TMP/budget-exhausted" "$TMP/forge-unavailable" "$TMP/why"
+  BUDGET_EXHAUSTED=0
+  fm_pr_url_parse "$url" && [ "$FM_PR_PROVIDER" = gitlab ] || unobserved 'not a GitLab merge request URL' || return 1
+  MR_HOST=$FM_PR_HOST
+  projects="projects/${FM_PR_PATH//\//%2F}"
+  project="$projects/merge_requests/$FM_PR_NUMBER"
+  if ! command -v glab >/dev/null 2>&1; then
+    : > "$TMP/forge-unavailable"
+    printf 'glab is required to observe a GitLab merge request\n' >> "$TMP/why"
+    return 1
+  fi
+  FORGE_ERR="$TMP/core.err" glab_forge api "$project" --hostname "$MR_HOST" > "$TMP/core.json" || return 1
+  jq -e '(.state | IN("opened","closed","merged","locked")) and (.author.username | type == "string")' "$TMP/core.json" >/dev/null \
+    || unobserved 'core read returned an unexpected shape' || return 1
+  head=$(jq -er '.sha | select(test("^[a-fA-F0-9]{40}$"))' "$TMP/core.json") \
+    || unobserved 'core read has no head sha' || return 1
+  # A pipeline that did not run at the merge request head says nothing about it.
+  if jq -e --arg head "$head" '.head_pipeline.sha == $head' "$TMP/core.json" >/dev/null; then
+    local pipeline_id
+    pipeline_id=$(jq -er '.head_pipeline.id | tostring' "$TMP/core.json") || return 1
+    FORGE_ERR="$TMP/jobs.err" glab_pages "$TMP/jobs.json" "$projects/pipelines/$pipeline_id/jobs?per_page=100" &
+    pids+=("$!")
+  else
+    printf '[[]]\n' > "$TMP/jobs.json"
+  fi
+  FORGE_ERR="$TMP/notes.err" glab_pages "$TMP/notes.json" "$project/notes?per_page=100&sort=asc" &
+  pids+=("$!")
+  # GitLab notes carry no author association; a project member at Developer or
+  # above stands in for GitHub's owner, member or collaborator.
+  FORGE_ERR="$TMP/members.err" glab_pages "$TMP/members.json" "$projects/members/all?per_page=100" &
+  pids+=("$!")
+  wait_forges "${pids[@]}" || return 1
+  for file in notes members jobs; do
+    jq -e 'type == "array" and all(.[]; type == "array")' "$TMP/$file.json" >/dev/null \
+      || unobserved "$file read returned an unexpected shape" || return 1
+  done
+  FORGE_ERR="$TMP/head.err" glab_forge api "$project" --hostname "$MR_HOST" > "$TMP/after.json" || return 1
+  after=$(jq -er '.sha' "$TMP/after.json") || unobserved 'head read has no sha' || return 1
+  [ "$head" = "$after" ] || unobserved 'head changed during observation' || return 1
+  jq -n --arg url "$url" --slurpfile core "$TMP/core.json" --slurpfile notes "$TMP/notes.json" \
+    --slurpfile members "$TMP/members.json" --slurpfile jobs "$TMP/jobs.json" '
+    def check_state($status; $allow):
+      if $status | IN("success","success_with_warnings") then ["completed","success"]
+      elif $status == "failed" then (if $allow then ["completed","neutral"] else ["completed","failure"] end)
+      elif $status | IN("canceled","canceling") then ["completed","cancelled"]
+      elif $status == "skipped" then ["completed","skipped"]
+      elif $status == "manual" then (if $allow then ["completed","skipped"] else ["queued",null] end)
+      elif $status == "running" then ["in_progress",null]
+      else ["queued",null] end;
+    $core[0] as $c
+    | ([$members[0] | add // [] | .[] | select(.access_level >= 30) | .username]) as $maintainers
+    | ($c.detailed_merge_status // "unchecked") as $detail
+    | {head:$c.sha,state:(if $c.state == "locked" then "open" elif $c.state == "opened" then "open" else $c.state end),
+        draft:($c.draft // false),
+        mergeable:(if $c.has_conflicts == true or ($detail | IN("conflict","need_rebase")) then "conflicting"
+          elif $detail | IN("mergeable","ci_must_pass","ci_still_running","not_approved","requested_changes") then "mergeable"
+          else "unknown" end),
+        merge_status:$detail,
+        can_merge:($c.user.can_merge // false),
+        review_decision:(if $detail == "not_approved" then "REVIEW_REQUIRED" elif $detail == "requested_changes" then "CHANGES_REQUESTED" else "" end),
+        reviews:[],
+        checks:((if $c.head_pipeline.sha == $c.sha then
+            [$c.head_pipeline | check_state(.status; false) as $s
+              | {name:"pipeline",id:.id,status:$s[0],conclusion:$s[1],started_at:(.started_at // .created_at)}] else [] end)
+          + [$jobs[0] | add // [] | .[] | check_state(.status; (.allow_failure // false)) as $s
+              | {name,id,status:$s[0],conclusion:$s[1],started_at:(.started_at // .created_at)}]),
+        events:([$notes[0] | add // [] | .[]
+            | select((.system | not) and .author.username != $c.author.username and (.author.username | IN($maintainers[])))
+            | {token:("note:" + (.id | tostring) + ":" + (.updated_at // "")),
+               type:(if .type == "DiffNote" then "review-comment" else "comment" end),
+               source:($url + "#note_" + (.id | tostring)),head:(.position.head_sha // null),
+               author:.author.username,body:(.body // "" | .[:500])}])}' > "$TMP/observation.json" \
+    || unobserved 'observation could not be assembled' || return 1
+}
+
+validate_observation() { # canonical-url pr|issue
+  jq_lib -ne --arg url "$1" --arg kind "$2" --slurpfile observed "$TMP/observation.json" '
+    {schema:"fm-contributions.v1",task:"observation",records:[{url:$url,
+      kind:$kind,pending:[],seen:[],observation:$observed[0]}]}
+    | valid_record' >/dev/null || unobserved 'observation failed validation'
+}
+
+observe() { # canonical GitHub URL or GitLab merge request URL -> normalized JSON
   local url=$1 part number kind endpoint head after label
-  case "$url" in https://github.com/*) ;; *) return 1 ;; esac
+  case "$url" in
+    https://github.com/*) ;;
+    *) observe_gitlab "$url" || return 1; validate_observation "$url" pr; return ;;
+  esac
   part=${url#https://github.com/}; number=${part##*/}; part=${part%/*}; kind=${part##*/}; part=${part%/*}
   case "$kind" in pull) endpoint="repos/$part/pulls/$number" ;; issues) endpoint="repos/$part/issues/$number" ;; *) return 1 ;; esac
   rm -f -- "$TMP/budget-exhausted" "$TMP/forge-unavailable" "$TMP/why"
@@ -627,10 +727,7 @@ observe() { # canonical GitHub URL -> normalized JSON
       + (if $watch_replies then {watch_issue_replies:true} else {} end)' > "$TMP/observation.json" \
       || unobserved 'observation could not be assembled' || return 1
   fi
-  jq_lib -ne --arg url "$url" --arg kind "$kind" --slurpfile observed "$TMP/observation.json" '
-    {schema:"fm-contributions.v1",task:"observation",records:[{url:$url,
-      kind:(if $kind == "pull" then "pr" else "issue" end),pending:[],seen:[],observation:$observed[0]}]}
-    | valid_record' >/dev/null || unobserved 'observation failed validation'
+  validate_observation "$url" "$(if [ "$kind" = pull ]; then printf pr; else printf issue; fi)"
 }
 
 publish_pending() { # task canonical-url record-file
@@ -977,7 +1074,7 @@ case "${1:-}" in
     task=$2; url=$3
     fm_pr_task_id_valid "$task" || fail 'invalid contribution task'
     jq_lib -ne --arg url "$url" '$url | supported_url' >/dev/null \
-      || fail 'enroll needs a canonical github.com PR or issue URL'
+      || fail 'enroll needs a canonical github.com PR or issue URL or a GitLab merge request URL'
     acquire; read_saved
     [ "$ERRORS" -eq 0 ] || fail "$ERRORS unreadable contribution record(s); enrollment is unverified"
     if jq -e --arg task "$task" --arg url "$url" 'any(.[] | select(.task == $task) | .records[]; .url == $url and .retired != null)' "$TMP/saved.json" >/dev/null; then

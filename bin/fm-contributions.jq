@@ -1,6 +1,11 @@
 # Projection for fm-contributions.sh; its header owns the record contract.
+# Observed forges: GitHub pulls and issues on the exact github.com host, and
+# GitLab merge requests (read through glab) on any lowercase DNS host other than
+# github.com. Every other canonical URL stays visibly unmeasured.
 def supported_url:
-  type == "string" and test("^https://github[.]com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/(pull|issues)/[1-9][0-9]*$");
+  type == "string" and (test("^https://github[.]com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/(pull|issues)/[1-9][0-9]*$")
+    or ((startswith("https://github.com/") | not)
+      and test("^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/[^/]+(/[^/]+)*/-/merge_requests/[1-9][0-9]*$")));
 def contribution_kind: if split("/")[-2] == "issues" then "issue" else "pr" end;
 def unobserved_record:
   {url:.,kind:contribution_kind,checked_at:null,error:null,observation:null,verdict:null,seen:[],pending:[],notified:[]};
@@ -10,6 +15,13 @@ def unobserved_record:
 def canonical_url:
   type == "string" and (test("^https://github.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/(pull|issues)/[1-9][0-9]*$")
     or test("^https://[A-Za-z0-9.-]+/[A-Za-z0-9._/-]+/-/merge_requests/[1-9][0-9]*$"));
+# Measured forges: GitHub pulls and issues, and GitLab merge requests on any
+# lowercase DNS host other than github.com. A canonical URL outside both stays
+# visibly unmeasured.
+def measured_url:
+  type == "string" and (test("^https://github\\.com/[^/]+/[^/]+/(pull|issues)/[1-9][0-9]*$")
+    or (startswith("https://github.com/") | not)
+      and test("^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?/[^/]+(/[^/]+)*/-/merge_requests/[1-9][0-9]*$"));
 def sha: type == "string" and test("^[a-fA-F0-9]{40}$");
 def valid_record:
   try (.schema == "fm-contributions.v1" and (.task | type == "string")
@@ -40,6 +52,7 @@ def valid_record:
         and (.status | type == "string") and (.conclusion == null or (.conclusion | type == "string")))
       and (if $kind == "pr" then (.head | sha) and (.draft | type == "boolean")
         and (.mergeable | IN("mergeable","conflicting","unknown")) and (.can_merge | type == "boolean")
+        and (.merge_status == null or (.merge_status | type == "string"))
         and (.review_decision | IN("","APPROVED","CHANGES_REQUESTED","REVIEW_REQUIRED"))
         else (.ready | type == "boolean") end))))) catch false;
 def duration_text($seconds):
@@ -125,7 +138,7 @@ def projected($input; $saved; $now; $max_age):
          if $o.ready then {actor:"fleet",reason:"filed issue is ready-for-pr"}
          else {actor:"maintainer",reason:"awaiting issue triage"} end
        elif $o.draft then {actor:"fleet",reason:"draft delivery"}
-       elif $o.mergeable != "mergeable" then {actor:"fleet",reason:("mergeability " + ($o.mergeable // "unknown"))}
+       elif $o.mergeable != "mergeable" then {actor:"fleet",reason:("mergeability " + ($o.mergeable // "unknown") + (if $o.merge_status then " (" + $o.merge_status + ")" else "" end))}
        elif ($failed | length) > 0 then {actor:"fleet",reason:"checks failed"}
        elif ($no_verdict | length) > 0 or (($o.absent_checks // []) | length) > 0 then
          {actor:"fleet",reason:"check lane has no verdict"}
