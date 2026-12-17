@@ -4206,9 +4206,9 @@ rovo_config_override_flag() {
 # directory that does not exist at launch would leave the channel created
 # later outside the grant. The grant never covers the whole state/ (watcher
 # internals live there) or anything wider.
-claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
+claude_add_dirs_list() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
   local kind=$1 state_dir=$2 data_dir=$3 code_root=$4 id=$5
-  local state_real data_real root_real out='' d
+  local state_real data_real root_real
   local dirs=()
   state_real=$(cd "$state_dir" && pwd -P) || return 1
   case "$kind" in
@@ -4224,9 +4224,15 @@ claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
     dirs=("$state_real/operational-inbox" "$state_real/$id.inbox" "$data_real/$id" "$root_real/.agents/skills")
     ;;
   esac
-  for d in "${dirs[@]}"; do
+  printf '%s\n' "${dirs[@]}"
+}
+
+claude_add_dirs_flag() {  # <kind> <state-dir> <data-dir> <code-root> <task-id>
+  local out='' d dirs
+  dirs=$(claude_add_dirs_list "$@") || return 1
+  while IFS= read -r d; do
     out="$out--add-dir $(shell_quote "$d") "
-  done
+  done <<<"$dirs"
   printf '%s' "$out"
 }
 
@@ -6530,8 +6536,20 @@ claude*)
   else
     spawn_trust_args=("$WT" "$PROJ_ABS")
   fi
+  # The --add-dir grants raise their own trust dialog per directory, so the same
+  # directories claude_add_dirs_flag will pass are registered in the same write.
+  # Only the claude launch passes them; claude-derived harnesses that build no
+  # __CLAUDEADDDIRS__ grant register none.
+  if spawn_add_dirs=$(claude_add_dirs_list "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID"); then
+    while IFS= read -r spawn_add_dir; do
+      spawn_trust_args+=(--add-dir "$spawn_add_dir")
+    done <<<"$spawn_add_dirs"
+  else
+    echo "error: could not resolve the task-channel directories for $ID's claude --add-dir grant; $(spawn_endpoint_hint)" >&2
+    exit 1
+  fi
   if ! "$FM_ROOT/bin/fm-claude-trust.sh" "${spawn_trust_args[@]}" >/dev/null; then
-    echo "error: could not pre-register Claude workspace trust for $WT; refusing to launch a claude worker that would wedge on the trust dialog; $(spawn_endpoint_hint)" >&2
+    echo "error: could not pre-register Claude workspace trust for $WT and its --add-dir grants; refusing to launch a claude worker that would wedge on the trust dialog; $(spawn_endpoint_hint)" >&2
     exit 1
   fi
   ;;
