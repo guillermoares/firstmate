@@ -6540,13 +6540,13 @@ claude*)
   # directories claude_add_dirs_flag will pass are registered in the same write.
   # Only the claude launch passes them; claude-derived harnesses that build no
   # __CLAUDEADDDIRS__ grant register none.
-  if spawn_add_dirs=$(claude_add_dirs_list "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID"); then
+  # A grant that cannot be resolved here is left unregistered on purpose: the
+  # launch assembly below builds the same grant, refuses the spawn with its own
+  # diagnostic, and so never launches a worker with an untrusted directory.
+  if spawn_add_dirs=$(claude_add_dirs_list "$KIND" "$STATE" "$DATA" "$FM_ROOT" "$ID" 2>/dev/null); then
     while IFS= read -r spawn_add_dir; do
       spawn_trust_args+=(--add-dir "$spawn_add_dir")
     done <<<"$spawn_add_dirs"
-  else
-    echo "error: could not resolve the task-channel directories for $ID's claude --add-dir grant; $(spawn_endpoint_hint)" >&2
-    exit 1
   fi
   if ! "$FM_ROOT/bin/fm-claude-trust.sh" "${spawn_trust_args[@]}" >/dev/null; then
     echo "error: could not pre-register Claude workspace trust for $WT and its --add-dir grants; refusing to launch a claude worker that would wedge on the trust dialog; $(spawn_endpoint_hint)" >&2
