@@ -33,6 +33,10 @@ The why-two-entries mechanism and the consent-gating logic live in the script's 
 
 Never try to answer either dialog with a key.
 Firstmate's key plane carries only Enter, Escape, and C-c with no arrow navigation, so it cannot move a dialog's selection at all, and both dialogs render with the cursor on their declining option, which means a sent Enter ends the session instead of accepting.
+Each `--add-dir` grant raises a separate "Adding a new directory" trust dialog (cursor on "No, start without it", answered once only for that session and recorded nowhere).
+Verified on Claude Code 2.1.347 under `--permission-mode auto`: an exact-path `projects` entry with `hasTrustDialogAccepted` suppresses it.
+`fm-spawn.sh` passes the same directories `claude_add_dirs_list` yields to `../../../bin/fm-claude-trust.sh --add-dir` (ship, scout, secondmate, and relaunch, which share that launch path), trust flag only, in the same atomic write, and refuses the spawn when it does not land.
+
 A visible trust dialog means pre-registration did not take effect (or the project entry already carries an explicit decline) - inspect the store and the spawn's error output rather than sending keys.
 A visible external-imports dialog is expected, not a failure signal, whenever the project entry has no prior explicit approval on record - the common first-spawn case.
 `fm-control.sh <id> interrupt` delivers Escape, which is the safe way to clear a wedged workspace-trust dialog for inspection without answering it.

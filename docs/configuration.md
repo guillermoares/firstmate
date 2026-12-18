@@ -1834,6 +1834,8 @@ The environment prefix, session settings, model, effort flags, and the task-chan
 Every Firstmate-built Claude command line, in both modes, also passes `--add-dir` for exactly this task's Firstmate channel directories, resolved to real paths: a secondmate gets the parent home's `state/<id>.inbox` it reads its steers from; a ship or scout worker gets this home's `state/operational-inbox` (its launch record), `state/<id>.inbox` (its steers), `data/<id>` (its brief and report), and the code root's `.agents/skills`.
 The grant exists because Claude Code path-checks the Read/Glob/Grep file tools against cwd plus `--add-dir`, and since 2.1.257 the first outside read in `auto` mode parks the pane on a one-time interactive question, while a "Block" answer there writes `permissions.blockReadsOutsideWorkingDirectories` into user settings and then refuses the same reads under bypass too.
 It never covers the whole `state/` or anything wider.
+Claude Code also asks "Adding a new directory ... is this a directory you created or one you trust?" for each `--add-dir` path it has no trust record for, with the cursor on "No, start without it", which Firstmate's key plane cannot answer.
+`bin/fm-claude-trust.sh` therefore records `hasTrustDialogAccepted` for each granted directory in the same write as the launch directory (trust only, never import consent), and the spawn refuses when that registration does not land.
 
 Any other value or an unreadable file refuses every spawn from that home, whichever harness it would launch.
 This happens before any endpoint, worktree, or task record exists.

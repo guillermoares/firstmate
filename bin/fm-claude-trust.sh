@@ -8,8 +8,8 @@
 # block below for why that dialog is otherwise left for the worker to wedge
 # on rather than answered on the human's behalf.
 #
-# Usage: fm-claude-trust.sh <worktree> <project>
-#        fm-claude-trust.sh --secondmate-home <home> <id>
+# Usage: fm-claude-trust.sh <worktree> <project> [--add-dir <dir>]...
+#        fm-claude-trust.sh --secondmate-home <home> <id> [--add-dir <dir>]...
 #        fm-claude-trust.sh --lab-home <home>
 #   <worktree>  the isolated task worktree this spawn launches into
 #   <project>   the primary checkout that worktree belongs to
@@ -17,6 +17,8 @@
 #   <id>        the secondmate id that home must already be marked for
 #   --lab-home  the disposable lab home bin/fm-live-lab.sh launches a lab
 #               primary in
+#   --add-dir   a directory the launch grants with `claude --add-dir`
+#               (fm-spawn.sh's claude_add_dirs_flag); see ADD-DIR TRUST below
 # Prints one line naming what it registered; refuses loudly on anything else.
 #
 # WHY THIS EXISTS. Claude Code gates a folder it has never seen behind an
@@ -40,6 +42,22 @@
 # navigation from firstmate's steering plane. Only worktree mode reaches this
 # second dialog's flags: a secondmate home has no separate "project" entry to
 # carry consent forward from, so its registration stays trust-only.
+#
+# ADD-DIR TRUST. Claude Code raises a second trust dialog, "Adding a new
+# directory: <path> - is this a directory you created or one you trust?", for
+# every `--add-dir` path it has no trust record for, with the cursor on "No,
+# start without it" - unanswerable from firstmate's key plane for the same
+# reason as the workspace dialog. Verified 2026-12-17 on Claude Code 2.1.347
+# with --permission-mode auto in a scratch CLAUDE_CONFIG_DIR: an exact-path
+# projects entry carrying hasTrustDialogAccepted suppresses it, and the
+# answer given interactively holds only for that session and writes nothing.
+# Each --add-dir argument therefore gets the trust flag only (never an
+# external-imports flag, which is a consent grant), in the same atomic write as
+# the launch directory. An add dir must be an existing directory and is
+# refused when it is the filesystem root, a home directory, or the config
+# directory, the same names refused for the launch directory; the caller owns
+# which directories those are, and registration never widens beyond the exact
+# paths passed.
 #
 # TWO PROJECT-CONFIG ENTRIES IN WORKTREE MODE, NOT ONE. Registering both flags
 # on the worktree entry alone (the original trust-only design) leaves the
@@ -185,9 +203,28 @@ unset CDPATH \
   GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_GLOBAL \
   GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT
 
+# Peel every `--add-dir <dir>` pair out of the arguments before the mode is
+# chosen, so the positional shape each mode requires is unchanged.
+ADD_DIR_ARGS=()
+POSITIONAL=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --add-dir)
+      [ "$#" -ge 2 ] || { echo "error: --add-dir needs a directory" >&2; exit 2; }
+      ADD_DIR_ARGS+=("$2")
+      shift 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+set -- ${POSITIONAL[@]+"${POSITIONAL[@]}"}
+
 usage() {
-  echo "usage: fm-claude-trust.sh <worktree> <project>" >&2
-  echo "       fm-claude-trust.sh --secondmate-home <home> <id>" >&2
+  echo "usage: fm-claude-trust.sh <worktree> <project> [--add-dir <dir>]..." >&2
+  echo "       fm-claude-trust.sh --secondmate-home <home> <id> [--add-dir <dir>]..." >&2
   echo "       fm-claude-trust.sh --lab-home <home>" >&2
   exit 2
 }
@@ -211,6 +248,7 @@ case "${1:-}" in
     SUB_ID=
     PROJ_ARG=
     SCOPE_NOUN="lab home"
+    [ "${#ADD_DIR_ARGS[@]}" -eq 0 ] || usage
     ;;
   '' | -h | --help)
     usage
@@ -282,6 +320,16 @@ if [ -n "${HOME:-}" ]; then
   HOME_REAL=$(real_dir "$HOME") || true
   [ "$TARGET_REAL" != "${HOME_REAL:-}" ] || refuse "'$TARGET_REAL' is the home directory, not a $SCOPE_NOUN"
 fi
+
+ADD_DIRS_REAL=()
+for add_dir_arg in ${ADD_DIR_ARGS[@]+"${ADD_DIR_ARGS[@]}"}; do
+  add_dir_real=$(real_dir "$add_dir_arg") || true
+  [ -n "$add_dir_real" ] || refuse "add dir '$add_dir_arg' is not an accessible directory"
+  [ "$add_dir_real" != / ] || refuse "add dir '/' is the filesystem root"
+  [ "$add_dir_real" != "$CONFIG_DIR_REAL" ] || refuse "add dir '$add_dir_real' is the Claude config directory"
+  [ -z "${HOME_REAL:-}" ] || [ "$add_dir_real" != "$HOME_REAL" ] || refuse "add dir '$add_dir_real' is the home directory"
+  ADD_DIRS_REAL+=("$add_dir_real")
+done
 
 if [ "$MODE" = worktree ]; then
   WT_TOP=$(git -C "$TARGET_REAL" rev-parse --show-toplevel 2>/dev/null) || true
@@ -460,11 +508,12 @@ if [ "$MODE" = worktree ]; then
 else
   WRITE_ARGS=("$STORE" "$MODE" "$TARGET_REAL" "" "$TRUST_FLAG" "$IMPORT_FLAGS")
 fi
+WRITE_ARGS+=(${ADD_DIRS_REAL[@]+"${ADD_DIRS_REAL[@]}"})
 if ! node - "${WRITE_ARGS[@]}" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const [store, mode, target, project, trustFlag, importFlagsJson] = process.argv.slice(2);
+const [store, mode, target, project, trustFlag, importFlagsJson, ...addDirs] = process.argv.slice(2);
 const importFlags = JSON.parse(importFlagsJson);
 const readStore = () => {
   try {
@@ -540,6 +589,10 @@ const attempt = () => {
     setFlags(projects, target, [trustFlag]);
     keys = [[target, [trustFlag]]];
   }
+  for (const dir of addDirs) {
+    setFlags(projects, dir, [trustFlag]);
+    keys.push([dir, [trustFlag]]);
+  }
   // Unpredictable name plus an exclusive create: the config directory may be
   // writable by another local account, and a predictable path could be
   // pre-created there as a symlink that a plain write would follow into some
@@ -592,3 +645,6 @@ echo "trusted: $TARGET_REAL"
 if [ "$MODE" = worktree ]; then
   echo "trusted (project root): $PROJ_CANON"
 fi
+for add_dir_real in ${ADD_DIRS_REAL[@]+"${ADD_DIRS_REAL[@]}"}; do
+  echo "trusted (add dir): $add_dir_real"
+done

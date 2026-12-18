@@ -640,7 +640,7 @@ claude_launch_doorbell() {  # <launch command>
 # worktree AND deliver a record-backed doorbell for the brief, with no dialog to
 # answer and no human in the loop.
 test_claude_spawn_pretrusts_its_worktree_and_reaches_the_brief() {
-  local case_dir home proj wt config fakebin launch_log out launch doorbell record
+  local case_dir home proj wt config fakebin launch_log out launch doorbell record granted dir
   case_dir="$TMP_ROOT/spawn"
   home="$case_dir/home"
   proj="$case_dir/project"
@@ -673,7 +673,50 @@ test_claude_spawn_pretrusts_its_worktree_and_reaches_the_brief() {
   # would land somewhere the pane never looks.
   assert_grep "CLAUDE_CONFIG_DIR='$config'" "$launch_log" \
     "the launch command did not point the worker at the store that was trusted"
+  # Every directory the launch grants with --add-dir raises its own trust
+  # dialog, so each granted path must be trusted in the store the worker reads.
+  granted=$(grep -o -- "--add-dir '[^']*'" "$launch_log" | sed "s/^--add-dir '//; s/'\$//")
+  [ "$(printf '%s\n' "$granted" | grep -c .)" -eq 4 ] || fail "expected four --add-dir grants in the launch: $granted"
+  while IFS= read -r dir; do
+    assert_trusted "$config/.claude.json" "$dir" "the --add-dir grant $dir was not pre-trusted"
+    assert_trust_only_no_import_consent "$config/.claude.json" "$dir" \
+      "the --add-dir grant $dir gained import consent or lost trust"
+  done <<<"$granted"
   pass "fm-spawn.sh: a claude spawn pre-trusts its worktree and launches with a readable brief doorbell"
+}
+
+# --add-dir trust: each extra directory gets the trust flag only, in the same
+# write as the launch directory, and nothing broader is ever registered.
+test_add_dirs_are_trusted_without_import_consent() {
+  local rec out extra1 extra2
+  rec=$(make_case adddir)
+  read_case "$rec"
+  extra1="$CASE_DIR/extra1"
+  extra2="$CASE_DIR/extra2"
+  mkdir -p "$extra1" "$extra2"
+  out=$(CLAUDE_CONFIG_DIR="$CONFIG" HOME="$CONFIG" "$TRUST" "$WT" "$PROJ" --add-dir "$extra1" --add-dir "$extra2" 2>&1)
+  expect_code 0 $? "add dirs must be trusted: $out"
+  assert_contains "$out" "trusted (add dir): $extra1" "registration did not report the add dir"
+  assert_trust_only_no_import_consent "$CONFIG/.claude.json" "$extra1" "add dir entry gained import consent or lost trust"
+  assert_trust_only_no_import_consent "$CONFIG/.claude.json" "$extra2" "add dir entry gained import consent or lost trust"
+  assert_trusted "$CONFIG/.claude.json" "$WT" "the worktree lost trust when add dirs were registered"
+  pass "fm-claude-trust.sh: --add-dir directories are trusted without import consent"
+}
+
+test_add_dir_refusals() {
+  local rec out
+  rec=$(make_case adddir-refuse)
+  read_case "$rec"
+  out=$(CLAUDE_CONFIG_DIR="$CONFIG" HOME="$CASE_DIR" "$TRUST" "$WT" "$PROJ" --add-dir "$CASE_DIR/missing" 2>&1)
+  expect_code 1 $? "a missing add dir must be refused: $out"
+  out=$(CLAUDE_CONFIG_DIR="$CONFIG" HOME="$CASE_DIR" "$TRUST" "$WT" "$PROJ" --add-dir / 2>&1)
+  expect_code 1 $? "the filesystem root must be refused as an add dir: $out"
+  out=$(CLAUDE_CONFIG_DIR="$CONFIG" HOME="$CASE_DIR" "$TRUST" "$WT" "$PROJ" --add-dir "$CASE_DIR" 2>&1)
+  expect_code 1 $? "the home directory must be refused as an add dir: $out"
+  out=$(CLAUDE_CONFIG_DIR="$CONFIG" HOME="$CASE_DIR" "$TRUST" "$WT" "$PROJ" --add-dir "$CONFIG" 2>&1)
+  expect_code 1 $? "the config directory must be refused as an add dir: $out"
+  [ ! -e "$CONFIG/.claude.json" ] || assert_not_trusted "$CONFIG/.claude.json" "$WT" "a refused add dir still registered the worktree"
+  pass "fm-claude-trust.sh: refuses a missing, root, home or config add dir without registering anything"
 }
 
 # A secondmate home is the second directory a claude launch starts in, and it is
@@ -682,7 +725,7 @@ test_claude_spawn_pretrusts_its_worktree_and_reaches_the_brief() {
 # nothing was registered and the pane stopped on the dialog before it read its
 # charter.
 test_secondmate_standalone_clone_home_is_trusted() {
-  local case_dir home out launch doorbell record
+  local case_dir home out launch doorbell record granted dir
   case_dir="$TMP_ROOT/sm-clone-spawn"
   home="$case_dir/fm-homes/nomistakes-n1"
   seed_secondmate_home "$home" nomistakes-n1 clone
@@ -690,6 +733,11 @@ test_secondmate_standalone_clone_home_is_trusted() {
   expect_code 0 $? "a claude secondmate spawn into a standalone-clone home must succeed: $out"
   assert_trusted "$case_dir/claude-config/.claude.json" "$home" \
     "the claude secondmate spawn did not pre-register trust for its standalone-clone home"
+  granted=$(grep -o -- "--add-dir '[^']*'" "$case_dir/launch.log" | sed "s/^--add-dir '//; s/'\$//")
+  [ -n "$granted" ] || fail "the secondmate launch carried no --add-dir grant"
+  while IFS= read -r dir; do
+    assert_trusted "$case_dir/claude-config/.claude.json" "$dir" "the secondmate --add-dir grant $dir was not pre-trusted"
+  done <<<"$granted"
   assert_present "$case_dir/launch.log" "the claude secondmate spawn sent no launch command"
   assert_grep 'claude --dangerously-skip-permissions' "$case_dir/launch.log" \
     "the launch command was not the claude secondmate launch"
@@ -864,6 +912,8 @@ test_missing_node_is_refused
 test_scope_refusal_stays_fail_closed_without_node
 test_claude_spawn_pretrusts_its_worktree_and_reaches_the_brief
 test_refused_spawn_leaves_no_task_state
+test_add_dirs_are_trusted_without_import_consent
+test_add_dir_refusals
 test_secondmate_standalone_clone_home_is_trusted
 test_secondmate_leased_worktree_home_is_trusted
 test_secondmate_home_trust_refuses_everything_unseeded
